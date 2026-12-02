@@ -1,121 +1,86 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["scancode-toolkit", "requests"]
+# dependencies = ["scancode-toolkit", "requests", "pyyaml", "license-expression", "tqdm"]
 # ///
+"""Scan a project for licenses, check its installed dependencies and write compliance reports.
 
-import json
-import subprocess
-import sys
-import requests
-from pathlib import Path
-from datetime import datetime
-
-# 1. CORE LOGIC (Testable)
-
-def evaluate_compliance(detected_licenses):
-    """Determines recommendation and commercial viability."""
-    recommendation = "Apache-2.0"
-    commercial_allowed = True
-    blockers = []
-
-    # Use 'lic' instead of 'l'
-    normalized = [lic.lower() for lic in detected_licenses]
-    
-    if any("agpl" in lic for lic in normalized):
-        recommendation = "AGPL-3.0-only"
-        commercial_allowed = False
-    elif any("gpl" in lic for lic in normalized):
-        recommendation = "GPL-3.0-only"
-        commercial_allowed = False
-        
-    if not commercial_allowed:
-        # Use 'lic' here too
-        blockers = [lic for lic in detected_licenses if any(v in lic.lower() for v in ["gpl", "agpl"])]
-        
-    return recommendation, commercial_allowed, blockers
-
-# 2. EXTERNAL ACTIONS...
-
-def fetch_license_text(spdx_id):
-    """Downloads official text from SPDX."""
-    print(f"🌐 Fetching {spdx_id} text from SPDX...")
-    url = f"https://spdx.org/licenses/{spdx_id}.json"
-    try:
-        response = requests.get(url, timeout=10)
-        return response.json().get("licenseText")
-    except Exception as e:
-        print(f"❌ Error fetching license: {e}")
-        return None
-
-def apply_license(spdx_id, org_name):
-    """The 'Easiest Way': Fetches, formats, and writes the file."""
-    raw_text = fetch_license_text(spdx_id)
-    if not raw_text:
-        return
-
-    year = str(datetime.now().year)
-    # Standard SPDX placeholders
-    final_text = raw_text.replace("<year>", year).replace("[year]", year)
-    final_text = final_text.replace("<copyright holders>", org_name).replace("[name of copyright owner]", org_name)
-
-    with open("LICENSE", "w") as f:
-        f.write(final_text)
-    print(f"💾 Created LICENSE file using {spdx_id} template.")
-
-def setup_onboarding(target_path):
-    """Creates the necessary GitHub Action files in the target repo."""
-    # Define paths
-    workflow_path = Path(target_path) / ".github" / "workflows" / "compliance.yml"
-    
-    # Create directories if they don't exist
-    workflow_path.parent.mkdir(parents=True, exist_ok=True)
-    
-    # The YAML content that points back to YOUR toolkit repo
-    # Replace 'your-org/compliance-toolkit' with your actual path
-    yaml_content = """name: License Compliance
-on: [pull_request, workflow_dispatch]
-
-jobs:
-  license-check:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Run Org Compliance Check
-        uses: your-org/compliance-toolkit/.github/actions/license-check@main
+Usage: uv run python3 compliance_tool.py path/to/project [--apply] [--setup]
+Reports are written to analyses/<project>-<date>/.
 """
-    
-    with open(workflow_path, "w") as f:
-        f.write(yaml_content)
-    
-    print(f"✅ Created: {workflow_path}")
-    print("🚀 Onboarding complete! Commit this file to enable automatic license checks.")
 
-# 3. MAIN SCRIPT LOGIC
+import argparse
+import sys
+from datetime import date
+from pathlib import Path
 
-def main():
-    target = sys.argv[1] if len(sys.argv) > 1 else "."
-    apply_fix = "--apply" in sys.argv
-    org_name = "Your Org Name"
+import requests
+from tqdm import tqdm
 
-    # Run ScanCode
-    subprocess.run(["scancode", "-l", "--json-pp", "results.json", target], capture_output=True)
-    
-    with open("results.json") as f:
-        detected = {e for file in json.load(f).get('files', []) for e in file.get('license_expressions', [])}
+from src.actions import fetch_license_text, fill_license_template, write_workflow
+from src.classification import assess
+from src.dependencies import collect_dependencies
+from src.reports import analysis_dir, console_report, license_report, technical_report, write_yaml
+from src.scan import ScanError, file_expressions, own_code_matches, run_scancode
 
-    rec, comm_ok, blockers = evaluate_compliance(list(detected))
+ANALYSES_DIR = Path(__file__).resolve().parent / "analyses"
+ORG_NAME = "Your Org Name"
 
-    print(f"\nRecommendation: {rec}")
-    print(f"Commercial Release Possible: {'✅' if comm_ok else '❌'}")
-    if blockers: 
-        print(f"Hinderers: {', '.join(blockers)}")
 
-    if "--setup" in sys.argv:
-        setup_onboarding(target)
-        sys.exit(0)
-        
-    if apply_fix:
-        apply_license(rec, org_name)
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="License compliance check and recommendation.")
+    parser.add_argument("target", nargs="?", default=".", type=Path, help="project directory to scan")
+    parser.add_argument("--apply", action="store_true", help="write the recommended LICENSE file")
+    parser.add_argument("--setup", action="store_true", help="add the compliance GitHub workflow")
+    parser.add_argument("--include-deps", action="store_true",
+                        help="also file-scan dependency directories (.venv, node_modules, ...)")
+    parser.add_argument("--deps-env", type=Path,
+                        help="Python environment with the installed dependencies (default: TARGET/.venv)")
+    return parser.parse_args(argv)
+
+
+def progress(items: list, label: str) -> tqdm:
+    """Progress bar on stderr; hidden when stderr is not a terminal or there is nothing to do."""
+    return tqdm(items, desc=f"Reading {label}", unit="pkg", disable=None if items else True)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    target = args.target.resolve()
+    if not target.is_dir():
+        sys.exit(f"Not a directory: {target}")
+    out_dir = analysis_dir(ANALYSES_DIR, target, date.today())
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        scan, had_scan_errors = run_scancode(target, out_dir / "results.json", args.include_deps,
+                                             show_progress=sys.stderr.isatty())
+    except ScanError as error:
+        sys.exit(str(error))
+    matches = own_code_matches(scan, target)
+    dependencies = collect_dependencies(target, args.deps_env, track=progress)
+    verdict = assess(file_expressions(scan), (d.expression for d in dependencies if d.expression))
+
+    write_yaml(out_dir / "technical_report.yaml", technical_report(matches, dependencies))
+    write_yaml(out_dir / "license_report.yaml", license_report(matches, dependencies))
+
+    if had_scan_errors:
+        print(f"Warning: ScanCode reported errors for some files; see 'scan_errors' in {out_dir / 'results.json'}.")
+    print(console_report(matches, dependencies, verdict, out_dir))
+
+    if args.setup:
+        print(f"Created {write_workflow(target)}. Commit it to enable automatic license checks.")
+        return 0
+
+    if args.apply:
+        try:
+            text = fetch_license_text(verdict.recommendation)
+        except (requests.RequestException, KeyError, ValueError) as error:
+            sys.exit(f"Could not fetch the {verdict.recommendation} license text from SPDX: {error}")
+        license_path = target / "LICENSE"
+        license_path.write_text(fill_license_template(text, ORG_NAME, date.today().year))
+        print(f"Created {license_path} from the {verdict.recommendation} template.")
+    return 0
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
